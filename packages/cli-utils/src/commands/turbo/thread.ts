@@ -38,12 +38,14 @@ const TURBO_MAX_BATCH = 1_000;
 interface ImportTraceCache {
   /** Resolved import source per `fileName\0identifier` key */
   traces: Map<string, string | undefined>;
+  importSpecifiers: Map<string, Map<string, string | undefined>>;
   host: ts.CompilerHost | undefined;
   resolutionCache: ts.ModuleResolutionCache | undefined;
 }
 
 const createImportTraceCache = (): ImportTraceCache => ({
   traces: new Map(),
+  importSpecifiers: new Map(),
   host: undefined,
   resolutionCache: undefined,
 });
@@ -70,22 +72,67 @@ function traceCallToImportSource(
   const traceKey = `${sourceFile.fileName}\0${identifier.text}`;
   if (cache.traces.has(traceKey)) return cache.traces.get(traceKey);
 
-  let result: string | undefined;
-  const typeChecker = program.getTypeChecker();
-  const symbol = typeChecker.getSymbolAtLocation(identifier);
-  if (symbol && symbol.declarations) {
-    for (const declaration of symbol.declarations) {
-      const importDeclaration = findImportDeclaration(declaration);
-      if (importDeclaration && ts.isStringLiteral(importDeclaration.moduleSpecifier)) {
-        const moduleName = importDeclaration.moduleSpecifier.text;
-        result = resolveModulePath(moduleName, sourceFile, program, cache);
-        break;
+  let result = resolveImportedIdentifierPath(identifier, sourceFile, program, cache);
+
+  if (!result) {
+    const typeChecker = program.getTypeChecker();
+    const symbol = typeChecker.getSymbolAtLocation(identifier);
+    if (symbol && symbol.declarations) {
+      for (const declaration of symbol.declarations) {
+        const importDeclaration = findImportDeclaration(declaration);
+        if (importDeclaration && ts.isStringLiteral(importDeclaration.moduleSpecifier)) {
+          const moduleName = importDeclaration.moduleSpecifier.text;
+          result = resolveModulePath(moduleName, sourceFile, program, cache);
+          break;
+        }
       }
     }
   }
 
   cache.traces.set(traceKey, result);
   return result;
+}
+
+function resolveImportedIdentifierPath(
+  identifier: ts.Identifier,
+  sourceFile: ts.SourceFile,
+  program: ts.Program,
+  cache: ImportTraceCache
+): string | undefined {
+  let imports = cache.importSpecifiers.get(sourceFile.fileName);
+  if (!imports) {
+    imports = collectImportSpecifiers(sourceFile);
+    cache.importSpecifiers.set(sourceFile.fileName, imports);
+  }
+
+  const moduleName = imports.get(identifier.text);
+  return moduleName ? resolveModulePath(moduleName, sourceFile, program, cache) : undefined;
+}
+
+function collectImportSpecifiers(sourceFile: ts.SourceFile): Map<string, string | undefined> {
+  const imports = new Map<string, string | undefined>();
+
+  for (const node of sourceFile.statements) {
+    if (!ts.isImportDeclaration(node) || !ts.isStringLiteral(node.moduleSpecifier)) continue;
+    const moduleName = node.moduleSpecifier.text;
+    const importClause = node.importClause;
+    if (!importClause) continue;
+
+    if (importClause.name) imports.set(importClause.name.text, moduleName);
+
+    const namedBindings = importClause.namedBindings;
+    if (namedBindings) {
+      if (ts.isNamespaceImport(namedBindings)) {
+        imports.set(namedBindings.name.text, moduleName);
+      } else {
+        for (const element of namedBindings.elements) {
+          imports.set(element.name.text, moduleName);
+        }
+      }
+    }
+  }
+
+  return imports;
 }
 
 function findImportDeclaration(node: ts.Node): ts.ImportDeclaration | undefined {
@@ -269,6 +316,7 @@ export async function* _runTurbo(params: TurboParams): AsyncIterableIterator<Tur
 
   const uniqueGraphQLSources = new Map<string, GraphQLSourceFile>();
   const importTraceCache = createImportTraceCache();
+  const documentTypesByHash = new Map<string, string>();
 
   const processSourceFile = (
     sourceFile: ts.SourceFile,
@@ -350,11 +398,15 @@ export async function* _runTurbo(params: TurboParams): AsyncIterableIterator<Tur
       if (cachedDocument && cachedDocument.documentHash === documentHash.documentHash) {
         documentType = cachedDocument.documentType;
         isCached = true;
+      } else if (documentHash.documentHash && documentTypesByHash.has(documentHash.documentHash)) {
+        documentType = documentTypesByHash.get(documentHash.documentHash)!;
+        isCached = true;
       } else {
-        const returnType = checker.getTypeAtLocation(callExpression);
+        const signature = checker.getResolvedSignature(callExpression);
+        const returnType = signature && checker.getReturnTypeOfSignature(signature);
         // NOTE: `returnType.symbol` is incorrectly typed and is in fact
         // optional and not always present
-        if (!returnType.symbol || returnType.symbol.getEscapedName() !== 'TadaDocumentNode') {
+        if (!returnType?.symbol || returnType.symbol.getEscapedName() !== 'TadaDocumentNode') {
           warnings.push({
             message:
               `The discovered document is not of type "TadaDocumentNode".\n` +
@@ -367,6 +419,9 @@ export async function* _runTurbo(params: TurboParams): AsyncIterableIterator<Tur
         }
 
         documentType = checker.typeToString(returnType, callExpression, BUILDER_FLAGS);
+        if (documentHash.documentHash) {
+          documentTypesByHash.set(documentHash.documentHash, documentType);
+        }
       }
 
       documents.push({
