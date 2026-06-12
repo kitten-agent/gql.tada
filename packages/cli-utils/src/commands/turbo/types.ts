@@ -15,6 +15,7 @@ export interface TurboDocument {
   argumentKey: string;
   documentType: string;
   documentHash?: string;
+  isCached?: boolean;
 }
 
 export interface GraphQLSourceImport {
